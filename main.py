@@ -1,22 +1,23 @@
 import asyncio
 import builtins
+import contextlib
 import hashlib
 import html
+import json
 import os
 import random
 import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
-from importlib import metadata as importlib_metadata
+import uuid
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
 import aiohttp
 import imageio_ffmpeg
-import yt_dlp
-
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.message_components import File, Video
@@ -33,15 +34,209 @@ if not hasattr(builtins, "_ASTRBOT_YTDLP_RUNTIME"):
     builtins._ASTRBOT_YTDLP_RUNTIME = {
         "generation": 0,
         "instance": None,
-        "yt_dlp_restart_required": False,
+        "ytdlp_worker": None,
     }
+
+
+class YtDlpWorkerError(RuntimeError):
+    """Raised when the isolated yt-dlp worker cannot complete a task."""
+
+
+class YtDlpWorkerClient:
+    """Own one spawned yt-dlp process and speak newline-delimited JSON to it."""
+
+    protocol_version = 1
+    request_timeout = 3600
+    max_response_bytes = 16 * 1024 * 1024
+
+    def __init__(self, worker_script: Path, runtime_dir: Path):
+        self.worker_script = worker_script.resolve()
+        self.runtime_dir = runtime_dir.resolve()
+        self.loaded_version = ""
+        self._process: subprocess.Popen | None = None
+        self._stderr_thread: threading.Thread | None = None
+        self._lock = asyncio.Lock()
+        self._fingerprint: tuple | None = None
+
+    @property
+    def marker_path(self) -> Path:
+        return self.runtime_dir / ".ready"
+
+    def _current_fingerprint(self) -> tuple:
+        try:
+            stat = self.worker_script.stat()
+            script = (stat.st_mtime_ns, stat.st_size)
+        except OSError:
+            script = None
+        try:
+            marker = self.marker_path.stat()
+            runtime = (marker.st_mtime_ns, marker.st_size)
+        except OSError:
+            runtime = None
+        return script, runtime
+
+    async def request(self, action: str, payload: dict | None = None) -> dict:
+        async with self._lock:
+            await self._ensure_process_locked()
+            process = self._process
+            if process is None or process.stdin is None or process.stdout is None:
+                raise YtDlpWorkerError("yt-dlp worker 未启动")
+
+            request_id = uuid.uuid4().hex
+            request = {
+                "id": request_id,
+                "action": action,
+                "payload": payload or {},
+            }
+            encoded = (
+                json.dumps(request, ensure_ascii=False, separators=(",", ":"))
+                + "\n"
+            ).encode("utf-8")
+
+            try:
+                response = await asyncio.wait_for(
+                    asyncio.to_thread(self._exchange, process, encoded),
+                    timeout=self.request_timeout,
+                )
+            except TimeoutError as exc:
+                await self._stop_process_locked()
+                raise YtDlpWorkerError(
+                    f"yt-dlp worker 在 {self.request_timeout} 秒内无响应"
+                ) from exc
+            except (BrokenPipeError, ConnectionError) as exc:
+                await self._stop_process_locked()
+                raise YtDlpWorkerError("yt-dlp worker 连接已断开") from exc
+            except YtDlpWorkerError:
+                await self._stop_process_locked()
+                raise
+
+            if response.get("id") != request_id:
+                await self._stop_process_locked()
+                raise YtDlpWorkerError("yt-dlp worker 响应 ID 不匹配")
+            if not response.get("ok"):
+                error_type = str(response.get("error_type") or "WorkerError")
+                message = str(response.get("error") or "未知错误")
+                raise YtDlpWorkerError(f"{error_type}: {message}")
+
+            result = response.get("result")
+            if not isinstance(result, dict):
+                raise YtDlpWorkerError("yt-dlp worker 返回结果格式错误")
+            if action == "version":
+                self.loaded_version = str(result.get("version") or "")
+            return result
+
+    def _exchange(self, process: subprocess.Popen, encoded: bytes) -> dict:
+        if process.stdin is None or process.stdout is None:
+            raise YtDlpWorkerError("yt-dlp worker 管道不可用")
+        process.stdin.write(encoded)
+        process.stdin.flush()
+        line = process.stdout.readline(self.max_response_bytes + 1)
+        if not line:
+            exit_code = process.poll()
+            raise YtDlpWorkerError(
+                f"yt-dlp worker 已退出（退出码 {exit_code}）"
+            )
+        if len(line) > self.max_response_bytes:
+            raise YtDlpWorkerError("yt-dlp worker 响应超过大小限制")
+        try:
+            response = json.loads(line.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise YtDlpWorkerError("yt-dlp worker 返回了无效 JSON") from exc
+        if not isinstance(response, dict):
+            raise YtDlpWorkerError("yt-dlp worker 返回结果格式错误")
+        return response
+
+    async def _ensure_process_locked(self) -> None:
+        fingerprint = self._current_fingerprint()
+        if self._process is not None:
+            if (
+                self._process.returncode is None
+                and self._fingerprint == fingerprint
+            ):
+                return
+            await self._stop_process_locked()
+
+        env = os.environ.copy()
+        env["PYTHONUNBUFFERED"] = "1"
+        # AstrBot may inject plugin-private dependency paths through PYTHONPATH.
+        # The worker controls its own precedence so a private yt-dlp target can
+        # never be mixed with modules already loaded by the host process.
+        env.pop("PYTHONPATH", None)
+
+        kwargs = {}
+        if os.name == "nt":
+            kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+        else:
+            kwargs["start_new_session"] = True
+
+        self._process = subprocess.Popen(
+            [
+                sys.executable,
+                str(self.worker_script),
+                "--runtime-dir",
+                str(self.runtime_dir),
+            ],
+            cwd=str(self.worker_script.parent),
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+            **kwargs,
+        )
+        self._fingerprint = fingerprint
+        self._stderr_thread = threading.Thread(
+            target=self._drain_stderr,
+            args=(self._process,),
+            name="astrbot-ytdlp-worker-stderr",
+            daemon=True,
+        )
+        self._stderr_thread.start()
+
+    @staticmethod
+    def _drain_stderr(process: subprocess.Popen) -> None:
+        if process.stderr is None:
+            return
+        while True:
+            line = process.stderr.readline()
+            if not line:
+                return
+            text = line.decode("utf-8", errors="replace").rstrip()
+            if text:
+                logger.debug("[yt-dlp worker] %s", text)
+
+    async def stop(self) -> None:
+        async with self._lock:
+            await self._stop_process_locked()
+
+    async def _stop_process_locked(self) -> None:
+        process = self._process
+        self._process = None
+        self._fingerprint = None
+        if process is not None and process.poll() is None:
+            process.terminate()
+            try:
+                await asyncio.wait_for(
+                    asyncio.to_thread(process.wait), timeout=5
+                )
+            except TimeoutError:
+                process.kill()
+                await asyncio.to_thread(process.wait)
+        if self._stderr_thread is not None:
+            await asyncio.to_thread(self._stderr_thread.join, 2)
+            self._stderr_thread = None
+        if process is not None:
+            for stream in (process.stdin, process.stdout, process.stderr):
+                if stream is not None:
+                    with contextlib.suppress(OSError):
+                        stream.close()
 
 
 @register(
     "astrbot_plugin_yt_dlp",
     "ハ七",
     "QQ官方Bot单视频下载与本地富媒体上传",
-    "4.5.1",
+    "4.6.0-test2",
     "",
 )
 class YtDlpPlugin(Star):
@@ -54,6 +249,23 @@ class YtDlpPlugin(Star):
         self.temp_dir = self.data_dir / "temp"
         self.temp_dir.mkdir(parents=True, exist_ok=True)
         self._cleanup_stale_files()
+
+        runtime = builtins._ASTRBOT_YTDLP_RUNTIME
+        worker_script = Path(__file__).with_name("ytdlp_worker.py")
+        worker_runtime_dir = self.data_dir / "runtime" / "yt-dlp"
+        worker = runtime.get("ytdlp_worker")
+        if (
+            not isinstance(worker, YtDlpWorkerClient)
+            or worker.protocol_version != YtDlpWorkerClient.protocol_version
+            or worker.worker_script != worker_script.resolve()
+            or worker.runtime_dir != worker_runtime_dir.resolve()
+        ):
+            old_worker = worker
+            worker = YtDlpWorkerClient(worker_script, worker_runtime_dir)
+            runtime["ytdlp_worker"] = worker
+            if isinstance(old_worker, YtDlpWorkerClient):
+                asyncio.create_task(old_worker.stop())
+        self._ytdlp_worker = worker
 
         proxy = config.get("proxy", {}) or {}
         self.proxy_enabled = bool(proxy.get("enabled", False))
@@ -69,9 +281,6 @@ class YtDlpPlugin(Star):
         self._yt_dlp_update_lock = asyncio.Lock()
         self._last_yt_dlp_update_check = 0.0
         self._last_yt_dlp_update_result = None
-        self._yt_dlp_restart_required = bool(
-            builtins._ASTRBOT_YTDLP_RUNTIME.get("yt_dlp_restart_required", False)
-        )
 
         download = config.get("download", {}) or {}
         self.max_quality = str(download.get("max_quality", "1080p"))
@@ -136,7 +345,6 @@ class YtDlpPlugin(Star):
         self.moderation_group_whitelist = self.allowed_group_openids
 
         self.ffmpeg_exe = self._resolve_ffmpeg_exe()
-        runtime = builtins._ASTRBOT_YTDLP_RUNTIME
         runtime["generation"] = int(runtime.get("generation", 0)) + 1
         self._runtime_generation = runtime["generation"]
         runtime["instance"] = self
@@ -152,7 +360,7 @@ class YtDlpPlugin(Star):
             len(self.allowed_platform_instance_ids),
             self.public_domestic_only,
             self.enable_content_review and bool(self.moderation_provider_id),
-            self._get_yt_dlp_version(),
+            self._ytdlp_worker.loaded_version or "worker未启动",
             self.yt_dlp_auto_update,
         )
 
@@ -191,20 +399,10 @@ class YtDlpPlugin(Star):
             return system
         return "ffmpeg"
 
-    @staticmethod
-    def _get_yt_dlp_version() -> str:
-        """Return the version of the code loaded by this AstrBot process."""
-        # Prefer the already-imported module over distribution metadata. After a
-        # successful pip upgrade, metadata points at the new files while this
-        # process intentionally keeps using its safely loaded old modules until
-        # AstrBot is restarted.
-        loaded = getattr(getattr(yt_dlp, "version", None), "__version__", "")
-        if loaded:
-            return str(loaded)
-        try:
-            return str(importlib_metadata.version("yt-dlp"))
-        except Exception:
-            return "unknown"
+    async def _get_yt_dlp_version(self) -> str:
+        """Return the version loaded by the isolated worker process."""
+        result = await self._ytdlp_worker.request("version")
+        return str(result.get("version") or "unknown")
 
     @staticmethod
     def _version_key(version: str) -> tuple[int, ...]:
@@ -228,14 +426,10 @@ class YtDlpPlugin(Star):
             raise RuntimeError("PyPI 未返回有效版本号")
         return latest
 
-    @staticmethod
-    def _upgrade_yt_dlp_with_pip(expected_version: str) -> str:
-        """Upgrade the package used by the running interpreter.
-
-        The imported yt_dlp module is deliberately not reloaded here. Reloading a
-        package with many already-imported submodules can produce a mixed old/new
-        runtime. The caller tells the operator to restart AstrBot instead.
-        """
+    def _pip_install_yt_dlp_to_target(self, expected_version: str) -> str:
+        """Install yt-dlp into the plugin-private worker runtime directory."""
+        target = self._ytdlp_worker.runtime_dir
+        target.mkdir(parents=True, exist_ok=True)
         command = [
             sys.executable,
             "-m",
@@ -243,8 +437,12 @@ class YtDlpPlugin(Star):
             "install",
             "--disable-pip-version-check",
             "--no-input",
+            "--no-deps",
+            "--no-warn-script-location",
             "--upgrade",
-            "yt-dlp",
+            "--target",
+            str(target),
+            f"yt-dlp=={expected_version}",
         ]
         completed = subprocess.run(
             command,
@@ -256,27 +454,41 @@ class YtDlpPlugin(Star):
             check=False,
         )
         if completed.returncode != 0:
-            raise RuntimeError(f"pip 退出码 {completed.returncode}")
+            detail = "\n".join(
+                [line for line in (completed.stdout or "").splitlines() if line][-5:]
+            )
+            raise RuntimeError(
+                f"pip 退出码 {completed.returncode}"
+                + (f": {detail}" if detail else "")
+            )
+        return expected_version
 
-        probe = subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                "from importlib.metadata import version; print(version('yt-dlp'))",
-            ],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            timeout=20,
-            check=False,
-        )
-        installed = probe.stdout.strip().splitlines()[-1] if probe.returncode == 0 and probe.stdout.strip() else ""
-        if not installed:
-            raise RuntimeError("pip 已完成，但无法确认安装版本")
-        if YtDlpPlugin._version_key(installed) < YtDlpPlugin._version_key(expected_version):
-            raise RuntimeError("pip 未安装 PyPI 最新版本")
-        return installed
+    async def _upgrade_yt_dlp_with_pip(self, expected_version: str) -> str:
+        """Restart the worker around an isolated pip install, then verify it."""
+        worker = self._ytdlp_worker
+        marker = worker.marker_path
+        await worker.stop()
+        try:
+            marker.unlink(missing_ok=True)
+            installed = await asyncio.to_thread(
+                self._pip_install_yt_dlp_to_target, expected_version
+            )
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_text(installed, encoding="utf-8")
+            status = await worker.request("version")
+            actual = str(status.get("version") or "")
+            module_file = Path(str(status.get("module_file") or "")).resolve()
+            try:
+                module_file.relative_to(worker.runtime_dir)
+            except ValueError as exc:
+                raise RuntimeError("worker 未加载插件私有 yt-dlp") from exc
+            if self._version_key(actual) < self._version_key(expected_version):
+                raise RuntimeError(f"worker 实际加载版本仍为 {actual or 'unknown'}")
+            return actual
+        except Exception:
+            marker.unlink(missing_ok=True)
+            await worker.stop()
+            raise
 
     async def _check_and_update_yt_dlp(self) -> dict:
         """Check PyPI at most once per configured interval and upgrade if needed."""
@@ -291,7 +503,7 @@ class YtDlpPlugin(Star):
             if cached is not None and now - last_check < interval:
                 return cached
 
-            current = self._get_yt_dlp_version()
+            current = await self._get_yt_dlp_version()
             try:
                 latest = await self._fetch_latest_yt_dlp_version()
             except Exception as exc:
@@ -311,9 +523,7 @@ class YtDlpPlugin(Star):
                     }
                 else:
                     try:
-                        installed = await asyncio.get_running_loop().run_in_executor(
-                            None, self._upgrade_yt_dlp_with_pip, latest
-                        )
+                        installed = await self._upgrade_yt_dlp_with_pip(latest)
                     except Exception as exc:
                         logger.warning(
                             "[yt-dlp] 自动升级失败: current=%s latest=%s error=%s",
@@ -328,14 +538,8 @@ class YtDlpPlugin(Star):
                             "reason": type(exc).__name__,
                         }
                     else:
-                        # Persist this flag across plugin hot reloads in the same
-                        # process. A full AstrBot restart recreates builtins state.
-                        self._yt_dlp_restart_required = True
-                        builtins._ASTRBOT_YTDLP_RUNTIME[
-                            "yt_dlp_restart_required"
-                        ] = True
                         logger.info(
-                            "[yt-dlp] 已自动升级依赖: %s -> %s；等待 AstrBot 重启生效",
+                            "[yt-dlp] worker 已自动升级依赖并热切换: %s -> %s",
                             current,
                             installed,
                         )
@@ -352,7 +556,7 @@ class YtDlpPlugin(Star):
     async def _yt_dlp_failure_note(self, stage: str, error_text: str) -> str:
         if stage not in {"解析视频信息", "下载与封装"}:
             return ""
-        current = self._get_yt_dlp_version()
+        current = await self._get_yt_dlp_version()
         if not getattr(self, "yt_dlp_auto_update", True):
             return f"；当前 yt-dlp={current}，自动更新检测已关闭"
 
@@ -365,14 +569,13 @@ class YtDlpPlugin(Star):
         status = result.get("status")
         if status == "updated":
             return (
-                f"；已自动把 yt-dlp 从 {result['current']} 升级到 {result['latest']}。"
-                "当前进程仍载入旧版代码，请重启 AstrBot 后重试"
+                f"；已自动把 worker 的 yt-dlp 从 {result['current']} "
+                f"升级到 {result['latest']}，新 worker 已生效，请直接重试"
             )
         if status == "update_failed":
             return (
                 f"；检测到 yt-dlp {result['current']} 可升级至 {result['latest']}，"
-                "但自动升级失败，请在 AstrBot 的 Python 环境中手动执行 "
-                "python -m pip install -U yt-dlp 后重启"
+                "但 worker 私有运行时自动升级失败，请检查 AstrBot 的 pip 与目录权限后重试"
             )
         if status == "latest":
             note = f"；已检测：yt-dlp {result['current']} 是 PyPI 最新稳定版"
@@ -606,12 +809,10 @@ class YtDlpPlugin(Star):
     async def _extract_info(self, url: str) -> dict:
         options = self._ydl_base_options(url)
         options["skip_download"] = True
-
-        def task():
-            with yt_dlp.YoutubeDL(options) as ydl:
-                return ydl.extract_info(url, download=False)
-
-        info = await asyncio.get_running_loop().run_in_executor(None, task)
+        result = await self._ytdlp_worker.request(
+            "extract", {"url": url, "options": options}
+        )
+        info = result.get("info")
         if not isinstance(info, dict) or info.get("_type") == "playlist":
             raise ValueError("仅支持单视频链接，不支持播放列表")
         return info
@@ -728,15 +929,13 @@ class YtDlpPlugin(Star):
             "noplaylist": True,
         })
 
-        def task():
-            with yt_dlp.YoutubeDL(options) as ydl:
-                info = ydl.extract_info(url, download=True)
-                requested = info.get("requested_downloads") or []
-                candidates = [item.get("filepath") for item in requested if item.get("filepath")]
-                candidates += [info.get("filepath"), ydl.prepare_filename(info)]
-                return info, candidates
-
-        info, candidates = await asyncio.get_running_loop().run_in_executor(None, task)
+        result = await self._ytdlp_worker.request(
+            "download", {"url": url, "options": options}
+        )
+        info = result.get("info")
+        candidates = result.get("candidates") or []
+        if not isinstance(info, dict) or not isinstance(candidates, list):
+            raise RuntimeError("yt-dlp worker 返回的下载结果格式错误")
         files = [Path(value) for value in candidates if value and Path(value).exists()]
         if not files:
             files = sorted(self.temp_dir.glob(f"{task_id}_*"), key=lambda path: path.stat().st_mtime, reverse=True)
@@ -1064,12 +1263,6 @@ class YtDlpPlugin(Star):
         if not url.startswith(("http://", "https://")):
             yield event.plain_result("请提供包含 http/https 的单视频链接。")
             return
-        if getattr(self, "_yt_dlp_restart_required", False):
-            yield event.plain_result(
-                "yt-dlp 已完成自动升级；为避免混用新旧模块，请先重启整个 AstrBot 进程后再下载。"
-            )
-            return
-
         task_id = f"{int(time.time() * 1000)}_{hashlib_sha(url)}"
         size_mb = 0.0
         stage = "初始化"
@@ -1274,6 +1467,9 @@ class YtDlpPlugin(Star):
         runtime = builtins._ASTRBOT_YTDLP_RUNTIME
         if runtime.get("instance") is self:
             runtime["instance"] = None
+            worker = runtime.get("ytdlp_worker")
+            if isinstance(worker, YtDlpWorkerClient):
+                await worker.stop()
         logger.info("[yt-dlp] 插件已停止；临时文件由过期清理兜底")
 
 

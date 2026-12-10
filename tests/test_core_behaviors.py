@@ -10,7 +10,7 @@ from pathlib import Path
 
 def load_plugin_module():
     for name in list(sys.modules):
-        if name == "yt_plugin_under_test" or name.startswith("astrbot") or name in {"yt_dlp", "imageio_ffmpeg"}:
+        if name == "yt_plugin_under_test" or name.startswith("astrbot") or name == "imageio_ffmpeg":
             sys.modules.pop(name, None)
 
     astrbot_api = types.ModuleType("astrbot.api")
@@ -68,8 +68,6 @@ def load_plugin_module():
     sys.modules["astrbot.api.message_components"] = comp_mod
     sys.modules["astrbot.api.star"] = star_mod
 
-    yt_dlp = types.ModuleType("yt_dlp")
-    sys.modules["yt_dlp"] = yt_dlp
     imageio_ffmpeg = types.ModuleType("imageio_ffmpeg")
     imageio_ffmpeg.get_ffmpeg_exe = lambda: "ffmpeg"
     sys.modules["imageio_ffmpeg"] = imageio_ffmpeg
@@ -313,7 +311,11 @@ class CoreBehaviorTests(unittest.TestCase):
     def test_403_note_explains_when_yt_dlp_is_already_latest(self):
         plugin = self.make_plugin_shell()
         plugin.yt_dlp_auto_update = True
-        plugin._get_yt_dlp_version = lambda: "2026.7.4"
+
+        async def fake_version():
+            return "2026.7.4"
+
+        plugin._get_yt_dlp_version = fake_version
 
         async def fake_check():
             return {"status": "latest", "current": "2026.7.4", "latest": "2026.7.4"}
@@ -336,14 +338,18 @@ class CoreBehaviorTests(unittest.TestCase):
         plugin._yt_dlp_update_lock = asyncio.Lock()
         plugin._last_yt_dlp_update_check = 0.0
         plugin._last_yt_dlp_update_result = None
-        plugin._get_yt_dlp_version = lambda: "2025.1.1"
+
+        async def fake_version():
+            return "2025.1.1"
+
+        plugin._get_yt_dlp_version = fake_version
         calls = {"fetch": 0, "upgrade": 0}
 
         async def fake_fetch():
             calls["fetch"] += 1
             return "2026.7.4"
 
-        def fake_upgrade(expected):
+        async def fake_upgrade(expected):
             calls["upgrade"] += 1
             self.assertEqual(expected, "2026.7.4")
             return "2026.7.4"
@@ -360,6 +366,99 @@ class CoreBehaviorTests(unittest.TestCase):
         self.assertEqual(first["status"], "updated")
         self.assertEqual(second, first)
         self.assertEqual(calls, {"fetch": 1, "upgrade": 1})
+
+    def test_main_process_does_not_import_yt_dlp(self):
+        self.assertNotIn("yt_dlp", sys.modules)
+
+    def test_worker_uses_private_runtime_and_returns_json_version(self):
+        async def run():
+            with tempfile.TemporaryDirectory() as temp_dir:
+                runtime_dir = Path(temp_dir)
+                package_dir = runtime_dir / "yt_dlp"
+                package_dir.mkdir()
+                (package_dir / "version.py").write_text(
+                    '__version__ = "2099.12.31"\n',
+                    encoding="utf-8",
+                )
+                (package_dir / "__init__.py").write_text(
+                    "from .version import __version__\n"
+                    "class YoutubeDL:\n"
+                    "    def __init__(self, options):\n"
+                    "        self.options = options\n"
+                    "    def __enter__(self):\n"
+                    "        return self\n"
+                    "    def __exit__(self, *args):\n"
+                    "        return False\n"
+                    "    def extract_info(self, url, download=False):\n"
+                    "        return {'id': 'sample', 'title': 'Worker test', '_type': 'video'}\n"
+                    "    def sanitize_info(self, info):\n"
+                    "        return info\n"
+                    "    def prepare_filename(self, info):\n"
+                    "        return ''\n"
+                    "__all__ = ['__version__', 'YoutubeDL']\n",
+                    encoding="utf-8",
+                )
+                (runtime_dir / ".ready").write_text(
+                    "2099.12.31\n", encoding="utf-8"
+                )
+                worker = self.mod.YtDlpWorkerClient(
+                    Path(self.mod.__file__).with_name("ytdlp_worker.py"),
+                    runtime_dir,
+                )
+                try:
+                    version = await worker.request("version")
+                    extracted = await worker.request(
+                        "extract",
+                        {"url": "https://example.test/video", "options": {}},
+                    )
+                finally:
+                    await worker.stop()
+                return version, extracted, runtime_dir.resolve()
+
+        version, extracted, runtime_dir = asyncio.run(run())
+        self.assertEqual(version["version"], "2099.12.31")
+        self.assertTrue(
+            Path(version["module_file"]).resolve().is_relative_to(runtime_dir)
+        )
+        self.assertEqual(extracted["info"]["title"], "Worker test")
+
+    def test_upgrade_restarts_worker_around_private_target_install(self):
+        plugin = self.make_plugin_shell()
+        calls = []
+
+        class FakeWorker:
+            runtime_dir = plugin.data_dir / "runtime" / "yt-dlp"
+            marker_path = runtime_dir / ".ready"
+
+            async def stop(self):
+                calls.append("stop")
+
+            async def request(self, action, payload=None):
+                calls.append(action)
+                return {
+                    "version": "2026.8.1",
+                    "module_file": str(
+                        self.runtime_dir / "yt_dlp" / "__init__.py"
+                    ),
+                }
+
+        plugin._ytdlp_worker = FakeWorker()
+
+        def fake_install(expected):
+            calls.append(f"install:{expected}")
+            return "2026.8.1"
+
+        plugin._pip_install_yt_dlp_to_target = fake_install
+        installed = asyncio.run(plugin._upgrade_yt_dlp_with_pip("2026.8.1"))
+        self.assertEqual(installed, "2026.8.1")
+        self.assertEqual(
+            calls,
+            ["stop", "install:2026.8.1", "version"],
+        )
+        self.assertEqual(
+            FakeWorker.marker_path.read_text(encoding="utf-8").strip(),
+            "2026.8.1",
+        )
 
     def test_upload_failure_does_not_trigger_yt_dlp_update_check(self):
         plugin = self.make_plugin_shell()
