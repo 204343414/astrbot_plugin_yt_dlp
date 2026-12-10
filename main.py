@@ -315,7 +315,7 @@ class YtDlpWorkerClient:
     "astrbot_plugin_yt_dlp",
     "ハ七",
     "QQ官方Bot单视频下载与本地富媒体上传",
-    "4.6.0-test3",
+    "4.6.0",
     "",
 )
 class YtDlpPlugin(Star):

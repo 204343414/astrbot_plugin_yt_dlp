@@ -1,6 +1,6 @@
 # 🎬 AstrBot 全能视频下载插件 (Video Downloader)
 
-一个基于 `yt-dlp` 的单视频解析、下载与发送插件。面向 AstrBot v4.26.x，重点兼容 **QQ 官方 Bot**。
+一个基于 `yt-dlp` 的单视频解析、下载与发送插件。面向 AstrBot v4.x，已在 v4.30.4 验证，重点兼容 **QQ 官方 Bot**。
 
 ## ✨ 功能特色
 
@@ -13,17 +13,29 @@
 
 ## 更新记录
 
-### 4.6.0-test3
+### 4.6.0
 
 - 修复 worker 协议 stdout 被 yt-dlp、FFmpeg 或第三方库输出污染后，被误判为“无效 JSON”的问题。
 - worker 使用独立二进制协议管道和显式 UTF-8 编解码，并把 fd 1 的低层输出统一重定向到 stderr。
 - 主进程现在输出 worker 启停、任务开始/完成、yt-dlp stderr、非协议 stdout 预览和最近错误日志；异常响应会附带脱敏、截断后的诊断信息。
-
-### 4.6.0-test2
-
 - yt-dlp 改由独立 `ytdlp-worker` 子进程导入和执行，AstrBot 主进程不再共享 yt-dlp 解释器状态。
 - 自动升级改为“停止 worker → `pip --target` 安装到插件私有运行时 → 启动并验证新 worker”，升级后直接重试即可。
 - 增加 worker JSON 协议、私有运行时优先级和升级热切换测试。
+
+## 发布与构建
+
+- 功能代码、配置 schema 和依赖声明以 `test` 分支为准。
+- `master` 分支保存正式版 `metadata.yaml`、README 与发布说明。
+- 发布构建时应从 `test` 分支取得插件内容，再使用 `master` 中的正式元数据和 README。
+- `metadata.yaml` 的 `repo` 保持正式仓库根地址，避免后续插件更新直接取得 test 分支中的测试版元数据。
+
+在 `master` 分支执行以下命令生成发布包：
+
+```shell
+python tools/build_release.py
+```
+
+构建结果写入 `dist/astrbot_plugin_yt_dlp.zip`。脚本会排除测试、缓存和本地工具目录，并检查产物不超过 AstrBot 市场要求的 16MB。
 
 ## 指令
 
@@ -36,7 +48,7 @@
 
 在 AstrBot 插件配置页调整 `_conf_schema.json` 暴露的字段即可。
 
-> 本仓库主分支名是 `master`。`metadata.yaml` 已显式使用 `/tree/master`，避免 AstrBot 在 GitHub 默认分支查询失败时回退下载不存在的 `main.zip`。如果旧版更新时报 `refs/heads/main 404`，请先按下方排错说明修正一次已安装插件的仓库地址。
+> 正式发布包由 `master` 中的 `metadata.yaml` 和 README、配合 `test` 分支的功能代码构建。如果旧版更新时报 `refs/heads/main 404`，请先按下方排错说明修正一次已安装插件的仓库地址。
 
 ### yt-dlp 依赖自动更新
 
@@ -104,16 +116,15 @@ Bilibili 412 通常是风控/登录态/指纹问题；配置 cookies 能提高�
 .../zip/refs/heads/main 404 Not Found
 ```
 
-原因是本仓库分支名为 `master`，而 AstrBot 获取 GitHub 默认分支失败后回退到了 `main`。旧版需要先把服务器上的
+原因是旧版没有固定功能分支，而 AstrBot 获取 GitHub 默认分支失败后回退到了 `main`。旧版需要先把服务器上的
 `/AstrBot/data/plugins/astrbot_plugin_yt_dlp/metadata.yaml` 中 `repo` 改为：
 
 ```yaml
-repo: "https://github.com/204343414/astrbot_plugin_yt_dlp/tree/master"
+repo: "https://github.com/JackCommandBlock/astrbot_plugin_yt_dlp"
 ```
 
 保存后重载插件（或重启 AstrBot），再点更新。也可以直接使用
-`https://github.com/204343414/astrbot_plugin_yt_dlp/archive/refs/heads/master.zip`
-手动覆盖安装。新版元数据已显式固定 `master`，以后不再依赖默认分支查询。
+`dist/astrbot_plugin_yt_dlp.zip` 发布包手动覆盖安装。
 
 失败消息会包含阶段，例如：
 
@@ -183,8 +194,6 @@ HTTP Error 412: Precondition Failed
 插件只把提取到的第一个 URL 交给 yt-dlp；Bilibili URL 仍会继续自动清洗跟踪参数。
 
 ## 文件转 QQ 官方视频媒体
-
-新增：
 
 ```text
 /转视频
