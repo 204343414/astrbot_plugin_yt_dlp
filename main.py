@@ -1,5 +1,6 @@
 import asyncio
 import builtins
+import collections
 import contextlib
 import hashlib
 import html
@@ -55,6 +56,9 @@ class YtDlpWorkerClient:
         self.loaded_version = ""
         self._process: subprocess.Popen | None = None
         self._stderr_thread: threading.Thread | None = None
+        self._recent_stderr: collections.deque[str] = collections.deque(
+            maxlen=40
+        )
         self._lock = asyncio.Lock()
         self._fingerprint: tuple | None = None
 
@@ -95,7 +99,9 @@ class YtDlpWorkerClient:
 
             try:
                 response = await asyncio.wait_for(
-                    asyncio.to_thread(self._exchange, process, encoded),
+                    asyncio.to_thread(
+                        self._exchange, process, encoded, request_id
+                    ),
                     timeout=self.request_timeout,
                 )
             except TimeoutError as exc:
@@ -125,32 +131,92 @@ class YtDlpWorkerClient:
                 self.loaded_version = str(result.get("version") or "")
             return result
 
-    def _exchange(self, process: subprocess.Popen, encoded: bytes) -> dict:
+    @staticmethod
+    def _protocol_preview(raw: bytes, limit: int = 500) -> str:
+        return repr(raw[:limit]) + ("…" if len(raw) > limit else "")
+
+    def _exchange(
+        self, process: subprocess.Popen, encoded: bytes, request_id: str
+    ) -> dict:
         if process.stdin is None or process.stdout is None:
             raise YtDlpWorkerError("yt-dlp worker 管道不可用")
         process.stdin.write(encoded)
         process.stdin.flush()
-        line = process.stdout.readline(self.max_response_bytes + 1)
-        if not line:
-            exit_code = process.poll()
-            raise YtDlpWorkerError(
-                f"yt-dlp worker 已退出（退出码 {exit_code}）"
-            )
-        if len(line) > self.max_response_bytes:
-            raise YtDlpWorkerError("yt-dlp worker 响应超过大小限制")
-        try:
-            response = json.loads(line.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise YtDlpWorkerError("yt-dlp worker 返回了无效 JSON") from exc
-        if not isinstance(response, dict):
-            raise YtDlpWorkerError("yt-dlp worker 返回结果格式错误")
-        return response
+        total_bytes = 0
+        rejected_lines = []
+        for line_number in range(1, 21):
+            line = process.stdout.readline(self.max_response_bytes + 1)
+            if not line:
+                exit_code = process.poll()
+                raise YtDlpWorkerError(
+                    f"yt-dlp worker 已退出（退出码 {exit_code}）"
+                )
+            total_bytes += len(line)
+            if total_bytes > self.max_response_bytes:
+                raise YtDlpWorkerError("yt-dlp worker 响应超过大小限制")
+            try:
+                response = json.loads(line.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                preview = self._protocol_preview(line)
+                rejected_lines.append(preview)
+                logger.warning(
+                    "[yt-dlp worker] 忽略非协议 stdout: request=%s line=%d preview=%s",
+                    request_id,
+                    line_number,
+                    preview,
+                )
+                continue
+            if not isinstance(response, dict):
+                preview = self._protocol_preview(line)
+                rejected_lines.append(preview)
+                logger.warning(
+                    "[yt-dlp worker] 忽略非对象 stdout: request=%s line=%d preview=%s",
+                    request_id,
+                    line_number,
+                    preview,
+                )
+                continue
+            if response.get("id") != request_id:
+                preview = self._protocol_preview(line)
+                rejected_lines.append(preview)
+                logger.warning(
+                    "[yt-dlp worker] 忽略响应 ID 不匹配的 stdout: request=%s line=%d preview=%s",
+                    request_id,
+                    line_number,
+                    preview,
+                )
+                continue
+            if rejected_lines:
+                logger.warning(
+                    "[yt-dlp worker] request=%s 跳过了 %d 行非协议输出",
+                    request_id,
+                    len(rejected_lines),
+                )
+            return response
+
+        recent_stderr = " | ".join(
+            line[-500:] for line in list(self._recent_stderr)[-12:]
+        )
+        if len(recent_stderr) > 900:
+            recent_stderr = "…" + recent_stderr[-900:]
+        details = " ; ".join(rejected_lines[-3:])
+        logger.error(
+            "[yt-dlp worker] request=%s 无有效 JSON 响应；stdout=%s；stderr=%s",
+            request_id,
+            details or "<empty>",
+            recent_stderr or "<empty>",
+        )
+        raise YtDlpWorkerError(
+            "yt-dlp worker 返回了无效 JSON"
+            + (f"；stdout={details}" if details else "")
+            + (f"；stderr={recent_stderr}" if recent_stderr else "")
+        )
 
     async def _ensure_process_locked(self) -> None:
         fingerprint = self._current_fingerprint()
         if self._process is not None:
             if (
-                self._process.returncode is None
+                self._process.poll() is None
                 and self._fingerprint == fingerprint
             ):
                 return
@@ -184,6 +250,7 @@ class YtDlpWorkerClient:
             bufsize=0,
             **kwargs,
         )
+        self._recent_stderr.clear()
         self._fingerprint = fingerprint
         self._stderr_thread = threading.Thread(
             target=self._drain_stderr,
@@ -192,9 +259,13 @@ class YtDlpWorkerClient:
             daemon=True,
         )
         self._stderr_thread.start()
+        logger.info(
+            "[yt-dlp worker] 已启动 pid=%s runtime=%s",
+            self._process.pid,
+            self.runtime_dir,
+        )
 
-    @staticmethod
-    def _drain_stderr(process: subprocess.Popen) -> None:
+    def _drain_stderr(self, process: subprocess.Popen) -> None:
         if process.stderr is None:
             return
         while True:
@@ -203,7 +274,14 @@ class YtDlpWorkerClient:
                 return
             text = line.decode("utf-8", errors="replace").rstrip()
             if text:
-                logger.debug("[yt-dlp worker] %s", text)
+                self._recent_stderr.append(text[-2000:])
+                if any(
+                    marker in text
+                    for marker in ("ERROR", "WARNING", "Traceback", "异常")
+                ):
+                    logger.warning("[yt-dlp worker stderr] %s", text)
+                else:
+                    logger.info("[yt-dlp worker stderr] %s", text)
 
     async def stop(self) -> None:
         async with self._lock:
@@ -214,6 +292,7 @@ class YtDlpWorkerClient:
         self._process = None
         self._fingerprint = None
         if process is not None and process.poll() is None:
+            logger.info("[yt-dlp worker] 正在停止 pid=%s", process.pid)
             process.terminate()
             try:
                 await asyncio.wait_for(
@@ -236,7 +315,7 @@ class YtDlpWorkerClient:
     "astrbot_plugin_yt_dlp",
     "ハ七",
     "QQ官方Bot单视频下载与本地富媒体上传",
-    "4.6.0-test2",
+    "4.6.0-test3",
     "",
 )
 class YtDlpPlugin(Star):

@@ -390,7 +390,10 @@ class CoreBehaviorTests(unittest.TestCase):
                     "    def __exit__(self, *args):\n"
                     "        return False\n"
                     "    def extract_info(self, url, download=False):\n"
-                    "        return {'id': 'sample', 'title': 'Worker test', '_type': 'video'}\n"
+                    "        import os\n"
+                    "        print('noise from print')\n"
+                    "        os.write(1, b'raw fd stdout noise\\n')\n"
+                    "        return {'id': 'sample', 'title': 'Worker 测试', '_type': 'video'}\n"
                     "    def sanitize_info(self, info):\n"
                     "        return info\n"
                     "    def prepare_filename(self, info):\n"
@@ -420,7 +423,7 @@ class CoreBehaviorTests(unittest.TestCase):
         self.assertTrue(
             Path(version["module_file"]).resolve().is_relative_to(runtime_dir)
         )
-        self.assertEqual(extracted["info"]["title"], "Worker test")
+        self.assertEqual(extracted["info"]["title"], "Worker 测试")
 
     def test_upgrade_restarts_worker_around_private_target_install(self):
         plugin = self.make_plugin_shell()

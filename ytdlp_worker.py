@@ -7,20 +7,43 @@ replacing this process rather than restarting AstrBot.
 
 import argparse
 import json
+import logging
+import os
 import sys
-import traceback
+import time
 from pathlib import Path
+
+_PROTOCOL_INPUT = sys.stdin.buffer
+# Keep the inherited stdout pipe for protocol responses, then point fd 1 at
+# stderr. This catches both print() and low-level os.write(1, ...) noise from
+# yt-dlp or helper libraries.
+_PROTOCOL_FD = os.dup(sys.stdout.fileno())
+os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
+_PROTOCOL_OUTPUT = os.fdopen(_PROTOCOL_FD, "wb", buffering=0)
+sys.stderr.reconfigure(encoding="utf-8", errors="backslashreplace")
+sys.stdout = sys.stderr
+
+logger = logging.getLogger("astrbot.ytdlp_worker")
+logger.setLevel(logging.INFO)
+logger.propagate = False
+_handler = logging.StreamHandler(sys.stderr)
+_handler.setFormatter(logging.Formatter("[yt-dlp-worker] %(asctime)s %(levelname)s %(message)s"))
+logger.addHandler(_handler)
 
 
 def _respond(payload: dict) -> None:
-    sys.stdout.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n")
-    sys.stdout.flush()
+    encoded = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode(
+        "utf-8"
+    )
+    _PROTOCOL_OUTPUT.write(encoded)
+    _PROTOCOL_OUTPUT.flush()
 
 
 def _load_yt_dlp(runtime_dir: Path):
     marker = runtime_dir / ".ready"
     if marker.is_file():
         sys.path.insert(0, str(runtime_dir))
+    logger.info("加载 yt-dlp runtime_dir=%s private=%s", runtime_dir, marker.is_file())
     import yt_dlp
 
     return yt_dlp
@@ -33,11 +56,18 @@ def _module_file(yt_dlp) -> str:
 def _run_request(yt_dlp, action: str, payload: dict) -> dict:
     if action == "version":
         version = str(getattr(getattr(yt_dlp, "version", None), "__version__", "") or "unknown")
-        return {
+        result = {
             "version": version,
             "module_file": _module_file(yt_dlp),
             "python": sys.executable,
         }
+        logger.info(
+            "版本 version=%s module=%s python=%s",
+            result["version"],
+            result["module_file"],
+            result["python"],
+        )
+        return result
 
     url = str(payload.get("url") or "").strip()
     options = payload.get("options") or {}
@@ -74,8 +104,11 @@ def main() -> int:
 
     runtime_dir = Path(args.runtime_dir).resolve()
     yt_dlp = None
-    for raw_line in sys.stdin:
+    logger.info("进程启动 pid=%s python=%s", os.getpid(), sys.executable)
+    for raw_line in _PROTOCOL_INPUT:
         request_id = ""
+        started = time.monotonic()
+        action = ""
         try:
             request = json.loads(raw_line)
             request_id = str(request.get("id") or "")
@@ -84,12 +117,24 @@ def main() -> int:
             if not isinstance(payload, dict):
                 raise ValueError("payload 必须是对象")
 
+            logger.info("任务开始 request=%s action=%s", request_id, action)
             if yt_dlp is None:
                 yt_dlp = _load_yt_dlp(runtime_dir)
             result = _run_request(yt_dlp, action, payload)
             _respond({"id": request_id, "ok": True, "result": result})
+            logger.info(
+                "任务完成 request=%s action=%s elapsed=%.2fs",
+                request_id,
+                action,
+                time.monotonic() - started,
+            )
         except BaseException as exc:
-            traceback.print_exc(file=sys.stderr)
+            logger.exception(
+                "任务失败 request=%s action=%s elapsed=%.2fs",
+                request_id,
+                action,
+                time.monotonic() - started,
+            )
             _respond(
                 {
                     "id": request_id,
