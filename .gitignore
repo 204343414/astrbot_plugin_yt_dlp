@@ -219,4 +219,4 @@ scripts/
 agent-project.toml
 AGENTS.md
 ruff.toml
-
+tests/
