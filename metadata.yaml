@@ -1,12 +1,11 @@
 name: astrbot_plugin_yt_dlp # 插件唯一识别名，以 astrbot_plugin_ 前缀开头
 # 插件名称（给人看的）
 display_name: 全能视频直链提取器
-# 描述（官方字段名是 desc，不是 description，见 dev/star/plugin-new.md）
+# 描述
 desc: 基于 yt-dlp 的多平台单视频解析、下载与 QQ 官方富媒体发送插件，支持 B站、YouTube、抖音等。
 # 版本号
 version: "4.6.0"
 # 作者
 author: ハ七
 # 插件的仓库地址
-# 正式更新源；发布构建由 tools/build_release.py 从 test 分支取功能代码。
-repo: "https://github.com/JackCommandBlock/astrbot_plugin_yt_dlp"
+repo: "https://github.com/204343414/astrbot_plugin_yt_dlp"
