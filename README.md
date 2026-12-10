@@ -15,27 +15,9 @@
 
 ### 4.6.0
 
-- 修复 worker 协议 stdout 被 yt-dlp、FFmpeg 或第三方库输出污染后，被误判为“无效 JSON”的问题。
-- worker 使用独立二进制协议管道和显式 UTF-8 编解码，并把 fd 1 的低层输出统一重定向到 stderr。
-- 主进程现在输出 worker 启停、任务开始/完成、yt-dlp stderr、非协议 stdout 预览和最近错误日志；异常响应会附带脱敏、截断后的诊断信息。
 - yt-dlp 改由独立 `ytdlp-worker` 子进程导入和执行，AstrBot 主进程不再共享 yt-dlp 解释器状态。
 - 自动升级改为“停止 worker → `pip --target` 安装到插件私有运行时 → 启动并验证新 worker”，升级后直接重试即可。
 - 增加 worker JSON 协议、私有运行时优先级和升级热切换测试。
-
-## 发布与构建
-
-- 功能代码、配置 schema 和依赖声明以 `test` 分支为准。
-- `master` 分支保存正式版 `metadata.yaml`、README 与发布说明。
-- 发布构建时应从 `test` 分支取得插件内容，再使用 `master` 中的正式元数据和 README。
-- `metadata.yaml` 的 `repo` 保持正式仓库根地址，避免后续插件更新直接取得 test 分支中的测试版元数据。
-
-在 `master` 分支执行以下命令生成发布包：
-
-```shell
-python tools/build_release.py
-```
-
-构建结果写入 `dist/astrbot_plugin_yt_dlp.zip`。脚本会排除测试、缓存和本地工具目录，并检查产物不超过 AstrBot 市场要求的 16MB。
 
 ## 指令
 
