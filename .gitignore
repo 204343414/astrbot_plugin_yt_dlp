@@ -205,3 +205,18 @@ cython_debug/
 marimo/_static/
 marimo/_lsp/
 __marimo__/
+
+# 凭据
+apikey.txt
+apikey*.txt
+
+# 本机工具脚本（workspace.scripts）：本地探针与自检，不入库
+scripts/
+
+# 本地运行产物
+.pytest_cache/
+*.log
+agent-project.toml
+AGENTS.md
+ruff.toml
+tests/
