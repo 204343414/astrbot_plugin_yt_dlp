@@ -31,6 +31,18 @@
         "default": 30,
         "min": 1,
         "hint": "用于避免多个失败请求反复访问 PyPI 或执行 pip；检测结果会在该时间内复用。"
+      },
+      "online_hot_update_test": {
+        "description": "运行一次在线 yt-dlp 热更新诊断",
+        "type": "bool",
+        "default": false,
+        "hint": "置为 true 后先切换到旧版，再沿正式自动更新链路切回 PyPI 最新版。测试会短暂停止当前 worker，完成后自动恢复为 false。"
+      },
+      "online_hot_update_test_result": {
+        "description": "在线热更新诊断结果",
+        "type": "string",
+        "default": "",
+        "hint": "只读诊断输出，包含升级前后版本、worker PID、模块路径和耗时。"
       }
     }
   },

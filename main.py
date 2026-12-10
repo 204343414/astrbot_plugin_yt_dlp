@@ -66,6 +66,11 @@ class YtDlpWorkerClient:
     def marker_path(self) -> Path:
         return self.runtime_dir / ".ready"
 
+    @property
+    def process_id(self) -> int | None:
+        process = self._process
+        return process.pid if process is not None and process.poll() is None else None
+
     def _current_fingerprint(self) -> tuple:
         try:
             stat = self.worker_script.stat()
@@ -315,7 +320,7 @@ class YtDlpWorkerClient:
     "astrbot_plugin_yt_dlp",
     "ハ七",
     "QQ官方Bot单视频下载与本地富媒体上传",
-    "4.6.0-test3",
+    "4.6.0-test4",
     "",
 )
 class YtDlpPlugin(Star):
@@ -360,6 +365,7 @@ class YtDlpPlugin(Star):
         self._yt_dlp_update_lock = asyncio.Lock()
         self._last_yt_dlp_update_check = 0.0
         self._last_yt_dlp_update_result = None
+        self._online_hot_update_test_task = None
 
         download = config.get("download", {}) or {}
         self.max_quality = str(download.get("max_quality", "1080p"))
@@ -442,6 +448,16 @@ class YtDlpPlugin(Star):
             self._ytdlp_worker.loaded_version or "worker未启动",
             self.yt_dlp_auto_update,
         )
+        if bool(dependency.get("online_hot_update_test", False)):
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                logger.warning("[yt-dlp] 在线热更新测试无法启动：当前没有事件循环")
+            else:
+                self._online_hot_update_test_task = loop.create_task(
+                    self._run_online_hot_update_test(),
+                    name="astrbot-ytdlp-online-hot-update-test",
+                )
 
     def _is_current_runtime(self) -> bool:
         runtime = builtins._ASTRBOT_YTDLP_RUNTIME
@@ -568,6 +584,113 @@ class YtDlpPlugin(Star):
             marker.unlink(missing_ok=True)
             await worker.stop()
             raise
+
+    async def _save_online_hot_update_test_result(self, result: dict) -> None:
+        dependency = self.config.setdefault("dependency", {})
+        dependency["online_hot_update_test"] = False
+        dependency["online_hot_update_test_result"] = json.dumps(
+            result, ensure_ascii=False, sort_keys=True
+        )
+        save_async = getattr(self.config, "save_config_async", None)
+        if save_async is not None:
+            await save_async()
+        else:
+            save = getattr(self.config, "save_config", None)
+            if save is None:
+                raise RuntimeError("AstrBotConfig 不支持保存诊断结果")
+            await asyncio.to_thread(save)
+
+    async def _run_online_hot_update_test(self) -> None:
+        """Force an old worker/runtime, then verify the production update path."""
+        started = time.time()
+        result = {
+            "status": "failed",
+            "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(started)),
+            "forced_version": "2026.7.4",
+        }
+        worker = self._ytdlp_worker
+        try:
+            async with self._download_semaphore:
+                before_status = await worker.request("version")
+                result["version_before"] = str(
+                    before_status.get("version") or "unknown"
+                )
+                result["worker_pid_before"] = worker.process_id
+
+                latest = await self._fetch_latest_yt_dlp_version()
+                result["latest"] = latest
+
+                # Deliberately install an older runtime. The public auto-update
+                # path below must replace both the process and the private files.
+                await worker.stop()
+                worker.marker_path.unlink(missing_ok=True)
+                await asyncio.to_thread(
+                    self._pip_install_yt_dlp_to_target,
+                    result["forced_version"],
+                )
+                worker.marker_path.parent.mkdir(parents=True, exist_ok=True)
+                worker.marker_path.write_text(
+                    result["forced_version"], encoding="utf-8"
+                )
+                forced_status = await worker.request("version")
+                result["forced_loaded_version"] = str(
+                    forced_status.get("version") or "unknown"
+                )
+                result["worker_pid_forced"] = worker.process_id
+
+                self._last_yt_dlp_update_check = 0.0
+                self._last_yt_dlp_update_result = None
+                update = await self._check_and_update_yt_dlp()
+                result["update_result"] = update
+                after_status = await worker.request("version")
+                result["version_after"] = str(
+                    after_status.get("version") or "unknown"
+                )
+                result["worker_pid_after"] = worker.process_id
+                result["module_file_after"] = str(
+                    after_status.get("module_file") or ""
+                )
+
+                if worker.process_id == result["worker_pid_forced"]:
+                    raise RuntimeError("热更新后 worker PID 未变化")
+                if self._version_key(result["version_after"]) < self._version_key(
+                    latest
+                ):
+                    raise RuntimeError(
+                        f"热更新后版本仍为 {result['version_after']}，期望 {latest}"
+                    )
+                module_file = Path(result["module_file_after"]).resolve()
+                module_file.relative_to(worker.runtime_dir)
+                result["status"] = "passed"
+        except Exception as exc:
+            result["error"] = f"{type(exc).__name__}: {exc}"
+            logger.exception("[yt-dlp] 在线热更新测试失败")
+            try:
+                latest = result.get("latest")
+                if latest:
+                    await self._upgrade_yt_dlp_with_pip(str(latest))
+            except Exception as recovery_exc:
+                result["recovery_error"] = (
+                    f"{type(recovery_exc).__name__}: {recovery_exc}"
+                )
+                logger.exception("[yt-dlp] 在线热更新测试失败后的恢复也失败")
+        finally:
+            result["elapsed_seconds"] = round(time.time() - started, 2)
+            try:
+                await self._save_online_hot_update_test_result(result)
+            except Exception:
+                logger.exception("[yt-dlp] 无法保存在线热更新测试结果")
+            logger.info(
+                "[yt-dlp] 在线热更新测试完成 status=%s before=%s forced=%s after=%s pid_before=%s pid_forced=%s pid_after=%s elapsed=%.2fs",
+                result.get("status"),
+                result.get("version_before"),
+                result.get("forced_loaded_version"),
+                result.get("version_after"),
+                result.get("worker_pid_before"),
+                result.get("worker_pid_forced"),
+                result.get("worker_pid_after"),
+                result["elapsed_seconds"],
+            )
 
     async def _check_and_update_yt_dlp(self) -> dict:
         """Check PyPI at most once per configured interval and upgrade if needed."""
